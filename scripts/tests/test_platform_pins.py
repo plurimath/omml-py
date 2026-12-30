@@ -166,6 +166,44 @@ class PinSetTests(unittest.TestCase):
         with self.assertRaises(SystemExit):
             wheel_tags.required_policy({"manylinux_2_28_x86_64"})
 
+    def test_musl_pins_carry_libgcc_rpath_and_bundle(self):
+        pins = self.pins()
+        for platform_id, platform in pins.items():
+            with self.subTest(platform=platform_id):
+                flags = platform.pins.get("rustflags") or ""
+                if platform.platform_tag.startswith("linux_musl_"):
+                    self.assertIn("-C link-arg=-Wl,-rpath,$ORIGIN", flags)
+                    self.assertEqual(platforms.expected_bundled_libraries(platform.pins), ["libgcc_s.so.1"])
+                    if platform_id in ("musllinux-x86_64", "musllinux-aarch64"):
+                        self.assertIn("-C target-feature=-crt-static", flags)
+                else:
+                    self.assertEqual(platforms.expected_bundled_libraries(platform.pins), [])
+
+    def test_bundled_libraries_are_validated_against_the_pin(self):
+        import hashlib
+        pin = platforms.pin_for("musllinux-x86_64").pins
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work)
+            header = elf_header("x86_64")
+            (root / "libgcc_s.so.1").write_bytes(header)
+            entry = {"name": "libgcc_s.so.1",
+                     "sha256": hashlib.sha256(header).hexdigest(), "source": "/usr/lib/libgcc_s.so.1"}
+            platforms.validate_bundled_libraries(pin, [entry], root)
+            with self.assertRaises(ValueError):
+                platforms.validate_bundled_libraries(pin, [{**entry, "sha256": "0" * 64}], root)
+            with self.assertRaises(ValueError):
+                platforms.validate_bundled_libraries(pin, [], root)
+            with self.assertRaises(ValueError):
+                platforms.validate_bundled_libraries(pin, [{**entry, "name": "../libgcc_s.so.1"}], root)
+            (root / "libgcc_s.so.1").write_bytes(elf_header("aarch64"))
+            with self.assertRaises(ValueError):
+                platforms.validate_bundled_libraries(pin, [entry], root)
+        glibc = platforms.pin_for("manylinux-x86_64").pins
+        with tempfile.TemporaryDirectory() as work:
+            (Path(work) / "libgcc_s.so.1").write_bytes(elf_header("x86_64"))
+            with self.assertRaises(ValueError):
+                platforms.validate_bundled_libraries(glibc, [entry], work)
+
     def test_pin_lookup_accepts_ids_tags_and_files(self):
         self.assertEqual(platforms.pin_for("manylinux-ppc64le").platform_tag, "linux_ppc64le")
         self.assertEqual(platforms.pin_for("linux_musl_aarch64").id, "musllinux-aarch64")

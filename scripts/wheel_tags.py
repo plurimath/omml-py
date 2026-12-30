@@ -30,7 +30,20 @@ from pathlib import Path
 
 import platforms
 
-TOOLS = ["auditwheel==6.8.2", "twine==7.0.0", "wheel==0.48.0"]
+TOOLS = ["auditwheel==6.8.2", "wheel==0.48.0"]
+TWINE = "twine==7.0.0"
+# twine's keyring dependency on Linux pulls SecretStorage -> cryptography, which has
+# no wheels for the 32-bit Linux cells; twine's auth treats keyring as optional.
+TWINE_DEPENDENCIES = [
+    "id",
+    "packaging>=26.1",
+    "readme-renderer>=35.0",
+    "requests>=2.20",
+    "requests-toolbelt!=0.9.0,>=0.8.0",
+    "rfc3986>=1.4.0",
+    "rich>=14.3.3",
+    "urllib3>=1.26.0",
+]
 POLICY = re.compile(r"(?:many|musl)linux_\d+_\d+_[a-z0-9_]+")
 REQUIRED_POLICY = re.compile(r"(?:manylinux_2_17|musllinux_1_2)_[a-z0-9_]+")
 LEGACY_MANYLINUX = {
@@ -52,6 +65,8 @@ def tools_python():
     venv.EnvBuilder(with_pip=True, clear=True, symlinks=sys.platform != "win32").create(env)
     python = env / ("Scripts/python.exe" if sys.platform == "win32" else "bin/python")
     output([python, "-m", "pip", "install", "--quiet", "--disable-pip-version-check", *TOOLS])
+    output([python, "-m", "pip", "install", "--quiet", "--disable-pip-version-check", "--no-deps", TWINE])
+    output([python, "-m", "pip", "install", "--quiet", "--disable-pip-version-check", *TWINE_DEPENDENCIES])
     return python
 
 

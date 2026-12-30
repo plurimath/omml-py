@@ -19,6 +19,7 @@
   ],
   "library": "libomml.so",
   "target": "i586-alpine-linux-musl",
+  "rustflags": "-C link-arg=-Wl,-rpath,$ORIGIN",
   "metadata_target": "i686-unknown-linux-musl",
   "chrono_archive": {
     "version": "0.4.42",

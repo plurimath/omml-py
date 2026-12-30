@@ -30,7 +30,11 @@ ppc64le/s390x/armv7l gnu) for Linux, native runners for Windows and macOS
 (where both slices are built and `lipo`d into one universal2 `libomml.dylib`).
 Linux wheels are auditwheel-checked against the required `manylinux_2_17` or
 `musllinux_1_2` policy and retagged to the explicit release platform tags; no
-wheel leaves the build with a `linux_*` tag.
+wheel leaves the build with a `linux_*` tag. Musl wheels link Rust's unwinder
+against `libgcc_s.so.1`, which the musllinux policy does not whitelist, so the
+musl native build links the cdylib with an `$ORIGIN` rpath and bundles the
+build environment's `libgcc_s.so.1` beside `libomml.so`; the build receipt
+records its digest and the wheel runtime verifies it like the cdylib itself.
 
 Windows x86_64 wheels use the independently sealed `native-source.win_amd64.json`
 and bundle `omml.dll`. The qualified production build uses

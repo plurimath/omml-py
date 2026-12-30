@@ -28,6 +28,7 @@ import json
 import platform
 import sys
 import sysconfig
+from hashlib import sha256
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -160,6 +161,47 @@ def _host_platform():
     raise SystemExit(f"unsupported host platform {sys.platform}")
 
 
+# musl wheels link Rust std's unwinder against the system libgcc_s.so.1. The
+# musllinux policy does not whitelist it (only libc.musl and libz), so the musl
+# wheels carry the build environment's libgcc_s.so.1 next to libomml.so and the
+# library finds it through an $ORIGIN rpath.
+MUSL_BUNDLED_LIBRARIES = ("libgcc_s.so.1",)
+
+
+def is_musl_pins(pins):
+    targets = pins.get("targets") or [pins["target"]]
+    return any("-musl" in target for target in targets)
+
+
+def expected_bundled_libraries(pins):
+    """The system libraries a wheel for this pin must bundle beside its cdylib."""
+    return list(MUSL_BUNDLED_LIBRARIES) if is_musl_pins(pins) else []
+
+
+def validate_bundled_libraries(pins, entries, directory):
+    """Receipt bundled-library entries must be the pin's expected set, with matching
+    files of the pinned architecture in the native staging directory."""
+    if not isinstance(entries, list):
+        raise ValueError("bundled_libraries must be a list")
+    names = []
+    for entry in entries:
+        if not isinstance(entry, dict) or not isinstance(entry.get("name"), str):
+            raise ValueError("invalid bundled_libraries entry")
+        name = entry["name"]
+        if Path(name).name != name or name in names:
+            raise ValueError(f"invalid bundled library name: {name!r}")
+        names.append(name)
+        path = Path(directory) / name
+        if not path.is_file():
+            raise ValueError(f"bundled library is missing: {name}")
+        if sha256(path.read_bytes()).hexdigest() != entry.get("sha256"):
+            raise ValueError(f"bundled library differs from its receipt: {name}")
+        verify_library(path, {**pins, "library": name})
+    expected = expected_bundled_libraries(pins)
+    if sorted(names) != sorted(expected):
+        raise ValueError(f"bundled libraries {names} do not match the platform pin {expected}")
+
+
 def _expected_archs(pins):
     targets = pins.get("targets") or [pins["target"]]
     archs = []
@@ -193,7 +235,7 @@ def verify_library(path, pins):
     data = Path(path).read_bytes()
     library = pins["library"]
     archs = _expected_archs(pins)
-    if library.endswith(".so"):
+    if library.endswith(".so") or ".so." in library:
         if len(archs) != 1:
             raise ValueError(f"{library}: ELF targets need a single target triple")
         if data[:4] != b"\x7fELF":

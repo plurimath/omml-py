@@ -45,6 +45,15 @@ class BuildNative(build_py):
         native.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(binary, native / binary.name)
         shutil.copyfile(receipt, native / "build-info.json")
+        for entry in info.get("bundled_libraries", []):
+            name = entry.get("name") if isinstance(entry, dict) else None
+            if not isinstance(name, str) or Path(name).name != name:
+                raise RuntimeError("Invalid bundled native library record")
+            source = binary.parent / name
+            if (not source.is_file()
+                    or sha256(source.read_bytes()).hexdigest() != entry.get("sha256")):
+                raise RuntimeError("Bundled native library disagrees with its receipt")
+            shutil.copyfile(source, native / name)
         notices = receipt.parent / "licenses"
         if not notices.is_dir():
             raise RuntimeError("Native dependency licenses are required")

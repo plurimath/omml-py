@@ -23,7 +23,7 @@ def _musl_runtime():
 def _expected_library(platform_tag):
     if not isinstance(platform_tag, str):
         return None
-    if platform_tag.startswith("win_"):
+    if platform_tag == "win32" or platform_tag.startswith("win_"):
         return "omml.dll"
     if platform_tag.startswith("macosx_"):
         return "libomml.dylib"
@@ -81,6 +81,14 @@ class Runtime:
             library_path = directory / receipt["library"]
             if sha256(library_path.read_bytes()).hexdigest() != receipt["sha256"]:
                 raise NativeRuntimeError("Bundled OMML library digest mismatch")
+            for entry in receipt.get("bundled_libraries", ()):
+                name = entry.get("name") if isinstance(entry, dict) else None
+                if not isinstance(name, str) or Path(name).name != name:
+                    raise NativeRuntimeError("Invalid bundled OMML library record")
+                bundled = directory / name
+                if (not bundled.is_file()
+                        or sha256(bundled.read_bytes()).hexdigest() != entry.get("sha256")):
+                    raise NativeRuntimeError("Bundled OMML library digest mismatch")
         self._library = CDLL(str(library_path))
         library = self._library
         library.omml_abi_version.argtypes = []

@@ -39,6 +39,10 @@ def validated_receipt(path, pins, binary, metadata_path, platform_tag):
         raise RuntimeError("Build receipt names a different library")
     if digest(binary) != receipt["library_sha256"]:
         raise RuntimeError("Library differs from the binary recorded in the build receipt")
+    try:
+        platforms.validate_bundled_libraries(pins, receipt.get("bundled_libraries"), binary.parent)
+    except ValueError as error:
+        raise RuntimeError(str(error))
     if digest(metadata_path) != receipt["cargo_metadata_sha256"]:
         raise RuntimeError("Cargo metadata differs from the build receipt")
     return receipt
@@ -185,6 +189,7 @@ def main():
             **pins, "library": binary.name, "sha256": digest(binary), "abi_version": 1,
             "target": build_receipt["target"] if build_receipt else pins["target"],
             "binary_provenance": "ci-build-receipt" if build_receipt else "pinned-binary",
+            "bundled_libraries": build_receipt["bundled_libraries"] if build_receipt else [],
             "build_receipt": build_receipt,
             "cargo_metadata_sha256": digest(args.target_metadata or args.cargo_metadata),
         }, indent=2) + "\n")

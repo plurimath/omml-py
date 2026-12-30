@@ -1,10 +1,12 @@
 """Build the pinned native library from a clean pinned checkout and write a build receipt.
 
 The receipt records what CI actually built: source commit, Cargo.lock hash, target and
-platform, compiler and Cargo versions, the exact build invocation, and the resulting
-library hash. The platform record (target triple(s), platform tag, library name,
-feature set, optional RUSTFLAGS and metadata filter platform) comes from the sealed
-platform pin file (--pins). Cross targets compile with `cargo build --target <triple>`;
+platform, compiler and Cargo versions, the exact build invocation, the resulting
+library hash, and any system library the wheel bundles beside the cdylib (musl
+wheels bundle the build environment's libgcc_s.so.1). The platform record (target
+triple(s), platform tag, library name, feature set, optional RUSTFLAGS and metadata
+filter platform) comes from the sealed platform pin file (--pins). Cross targets
+compile with `cargo build --target <triple>`;
 multi-target pins (macOS universal2) build each slice and combine them with `lipo`.
 scripts/build-wheel.py --build-receipt validates this receipt against the repository
 pins and the actual binary before packing. It does not replace the pinned
@@ -14,6 +16,7 @@ receipt.
 
 import argparse
 from hashlib import sha256
+import glob
 import json
 import os
 import platform
@@ -29,6 +32,26 @@ ROOT = Path(__file__).resolve().parents[1]
 
 def digest(path):
     return sha256(Path(path).read_bytes()).hexdigest()
+
+
+def find_libgcc():
+    """The libgcc_s.so.1 the musl toolchain linked the cdylib against."""
+    candidates = []
+    for compiler in ("cc", "gcc"):
+        path = shutil.which(compiler)
+        if not path:
+            continue
+        result = subprocess.run([path, "-print-file-name=libgcc_s.so.1"],
+                                capture_output=True, text=True)
+        if result.returncode == 0 and result.stdout.strip():
+            candidates.append(Path(result.stdout.strip()))
+    for pattern in ("/usr/lib*/libgcc_s.so.1", "/usr/lib/gcc/*/*/libgcc_s.so.1",
+                    "/usr/lib/*/libgcc_s.so.1", "/lib*/libgcc_s.so.1"):
+        candidates.extend(Path(match) for match in sorted(glob.glob(pattern)))
+    for candidate in candidates:
+        if candidate.is_absolute() and candidate.is_file():
+            return candidate.resolve()
+    raise SystemExit("refusing to build: libgcc_s.so.1 was not found in the musl build environment")
 
 
 def main():
@@ -93,6 +116,19 @@ def main():
         platforms.verify_library(library, pins)
     except ValueError as error:
         raise SystemExit(f"refusing to emit native library: {error}")
+    bundled_libraries = []
+    for name in platforms.expected_bundled_libraries(pins):
+        if name != "libgcc_s.so.1":
+            raise SystemExit(f"refusing to build: no finder for bundled library {name}")
+        source_libgcc = find_libgcc()
+        destination = out / name
+        shutil.copyfile(source_libgcc, destination)
+        bundled_libraries.append({
+            "name": name, "sha256": digest(destination), "source": str(source_libgcc)})
+    try:
+        platforms.validate_bundled_libraries(pins, bundled_libraries, out)
+    except ValueError as error:
+        raise SystemExit(f"refusing to emit bundled native library: {error}")
     metadata = out / "cargo-metadata.json"
     metadata_target = pins.get("metadata_target") or pins["target"]
     metadata_command = ["cargo", "metadata", "--locked", "--format-version", "1",
@@ -119,6 +155,7 @@ def main():
         "profile": "release",
         "library": library_name,
         "library_sha256": digest(library),
+        "bundled_libraries": bundled_libraries,
         "slices": [{"target": triple, "sha256": digest(point)}
                    for triple, point in zip(targets, slices)],
         "cargo_metadata_sha256": digest(metadata),

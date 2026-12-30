@@ -19,7 +19,7 @@
   ],
   "library": "libomml.so",
   "target": "aarch64-unknown-linux-musl",
-  "rustflags": "-C target-feature=-crt-static",
+  "rustflags": "-C target-feature=-crt-static -C link-arg=-Wl,-rpath,$ORIGIN",
   "chrono_archive": {
     "version": "0.4.42",
     "sha256": "145052bdd345b87320e369255277e3fb5152762ad123a901ef5c262dd38fe8d2",

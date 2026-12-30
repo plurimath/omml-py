@@ -19,6 +19,7 @@
   ],
   "library": "libomml.so",
   "target": "armv7-alpine-linux-musleabihf",
+  "rustflags": "-C link-arg=-Wl,-rpath,$ORIGIN",
   "metadata_target": "armv7-unknown-linux-musleabihf",
   "chrono_archive": {
     "version": "0.4.42",
