@@ -12,7 +12,12 @@
   "features": [
     "model-serde"
   ],
+  "platform": "win-amd64",
   "platform_tag": "win_amd64",
+  "wheel_platform_tags": [
+    "win_amd64"
+  ],
+  "library": "omml.dll",
   "target": "x86_64-pc-windows-msvc",
   "chrono_archive": {
     "version": "0.4.42",

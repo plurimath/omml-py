@@ -1,4 +1,4 @@
-"""Package the pinned native OMML build in a host-platform wheel."""
+"""Package the pinned native OMML build in a wheel for one platform pin."""
 
 import argparse
 from hashlib import sha256
@@ -8,9 +8,9 @@ from pathlib import Path
 import shutil
 import subprocess
 import sys
-import sysconfig
-import struct
 from tempfile import TemporaryDirectory
+
+import platforms
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -20,8 +20,8 @@ def digest(path):
 
 
 def validated_receipt(path, pins, binary, metadata_path, platform_tag):
-    """CI-produced artifact path: every receipt field must agree with the pins, the host
-    platform and the actual files. Nothing is skipped or rewritten."""
+    """CI-produced artifact path: every receipt field must agree with the pins, the
+    platform pin and the actual files. Nothing is skipped or rewritten."""
     receipt = json.loads(Path(path).read_bytes())
     if receipt.get("kind") != "native-build-receipt/v1":
         raise RuntimeError("Build receipt has an unknown kind")
@@ -31,6 +31,10 @@ def validated_receipt(path, pins, binary, metadata_path, platform_tag):
         raise RuntimeError("Build receipt Cargo.lock differs from the pinned lockfile")
     if receipt["platform_tag"] != pins["platform_tag"] or receipt["platform_tag"] != platform_tag:
         raise RuntimeError("Build receipt platform differs from the pinned wheel platform")
+    if receipt.get("target") != pins["target"]:
+        raise RuntimeError("Build receipt target differs from the pinned native target")
+    if pins.get("targets") and sorted(receipt.get("targets", ())) != sorted(pins["targets"]):
+        raise RuntimeError("Build receipt slices differ from the pinned native targets")
     if receipt["library"] != binary.name:
         raise RuntimeError("Build receipt names a different library")
     if digest(binary) != receipt["library_sha256"]:
@@ -47,18 +51,20 @@ def main():
     cli.add_argument("--cargo-metadata", required=True, type=Path)
     cli.add_argument("--wheel-dir", type=Path)
     cli.add_argument("--prepare-dir", type=Path, help="Validate and emit native receipt/notices without building a wheel")
-    cli.add_argument("--platform-tag", choices=("linux_x86_64", "win_amd64"))
+    cli.add_argument("--pins", type=Path, help="Sealed platform pin file (native-source*.json)")
+    cli.add_argument("--platform", help="Platform matrix cell id, platform tag or pin file")
+    cli.add_argument("--platform-tag", help="Platform tag or pin file (alias for --platform)")
     cli.add_argument("--target-metadata", type=Path, help="Exact target metadata when preparing on another platform")
     cli.add_argument("--build-receipt", type=Path, help="CI build receipt from scripts/build-native-receipt.py; replaces only the fixed library_sha256 comparison, after validating the receipt")
     args = cli.parse_args()
-    source = args.rust_source.resolve()
-    platform_tag = args.platform_tag or sysconfig.get_platform().replace("-", "_").replace(".", "_")
-    if args.platform_tag and not args.prepare_dir:
-        raise RuntimeError("Explicit target platforms are only supported for receipt preparation")
     if not args.prepare_dir and not args.wheel_dir:
         cli.error("--wheel-dir or --prepare-dir is required")
-    pin_file = ROOT / ("native-source.win_amd64.json" if platform_tag == "win_amd64" else "native-source.json")
-    pins = json.loads(pin_file.read_bytes())
+    if args.pins:
+        pins = json.loads(args.pins.read_bytes())
+    else:
+        pins = platforms.pin_for(args.platform or args.platform_tag).pins
+    platform_tag = pins["platform_tag"]
+    source = args.rust_source.resolve()
     revision = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=source, text=True).strip()
     if revision != pins["native_source_commit"]:
         raise RuntimeError("Rust checkout is at a different revision")
@@ -67,19 +73,18 @@ def main():
     if digest(source / "Cargo.lock") != pins["cargo_lock_sha256"]:
         raise RuntimeError("Cargo.lock differs from the pinned bytes")
     binary = args.library.resolve()
-    expected_library = "omml.dll" if platform_tag == "win_amd64" else "libomml.so"
-    if platform_tag != pins["platform_tag"] or binary.name != expected_library:
+    library_name = pins.get("library") or ("omml.dll" if platform_tag == "win_amd64" else "libomml.so")
+    if binary.name != library_name:
         raise RuntimeError("Native library does not target this wheel platform")
+    try:
+        platforms.verify_library(binary, {**pins, "library": library_name})
+    except ValueError as error:
+        raise RuntimeError(str(error))
     build_receipt = None
     if args.build_receipt:
         build_receipt = validated_receipt(args.build_receipt, pins, binary, args.cargo_metadata, platform_tag)
     elif not pins.get("library_sha256") or digest(binary) != pins["library_sha256"]:
         raise RuntimeError("This source requires its exact --build-receipt; no prebuilt library hash is admitted")
-    if platform_tag == "win_amd64":
-        image = binary.read_bytes()
-        pe = struct.unpack_from("<I", image, 0x3c)[0]
-        if image[:2] != b"MZ" or image[pe:pe+4] != b"PE\0\0" or struct.unpack_from("<H", image, pe+4)[0] != 0x8664:
-            raise RuntimeError("Native library is not a Windows AMD64 PE image")
     metadata_pin = pins.get("source_metadata_sha256", pins.get("cargo_metadata_sha256"))
     if metadata_pin and not build_receipt and digest(args.cargo_metadata) != metadata_pin:
         raise RuntimeError("Cargo metadata differs from the pinned native build")
@@ -188,11 +193,18 @@ def main():
             return
         env["OMML_NATIVE"] = str(binary)
         env["OMML_NATIVE_RECEIPT"] = str(receipt)
+        env["OMML_WHEEL_PLATFORM"] = platform_tag
+        wheel_dir = args.wheel_dir.resolve()
         subprocess.run(
-            [sys.executable, "-m", "pip", "wheel", "--no-build-isolation", "--no-deps",
-             "--wheel-dir", str(args.wheel_dir.resolve()), "."],
+            [sys.executable, "-m", "pip", "wheel", "--no-cache-dir", "--no-build-isolation", "--no-deps",
+             "--wheel-dir", str(wheel_dir), "."],
             cwd=ROOT, env=env, check=True,
         )
+        wheels = sorted(wheel_dir.glob("*.whl"))
+        expected_suffix = f"-py3-none-{platform_tag}.whl"
+        if len(wheels) != 1 or not wheels[0].name.endswith(expected_suffix):
+            raise RuntimeError(
+                f"built wheel does not match the pinned platform {platform_tag}: {[w.name for w in wheels]}")
 
 
 if __name__ == "__main__":

@@ -4,10 +4,19 @@ Configuration lives in ci/native-source.json. Native sources are fetched from th
 public GitHub repositories at the pinned revision. For local qualification before
 those repositories exist, set CI_LOCAL_SOURCES to a JSON object mapping repository
 names ("owner/name") to local clones that contain the pinned revision.
+
+Each step builds for one platform cell of the wheel matrix (scripts/platforms.py):
+--platform accepts a matrix cell id, a platform tag or a pin file name and defaults
+to this host's platform cell. The native library comes from the sealed platform pin
+(native-source*.json), which also fixes the library name, target triple(s), receipt
+platform tag and explicit release wheel tags.
 """
 from __future__ import annotations
 import argparse, hashlib, json, os, shutil, subprocess, sys, tempfile, time, venv
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import platforms
 
 ROOT = Path(__file__).resolve().parents[1]
 CONFIG = json.loads((ROOT / "ci/native-source.json").read_text(encoding="utf-8"))
@@ -62,12 +71,6 @@ def native_dir():
     return ROOT / "src" / PACKAGE / "_native"
 
 
-def library_file(stem):
-    if sys.platform == "win32":
-        return f"{stem}.dll"
-    return f"lib{stem}." + ("dylib" if sys.platform == "darwin" else "so")
-
-
 def sibling_checkouts():
     """Path dependencies (e.g. ../unitsdb-rs) are checked out next to the main source at their pins."""
     for dep in (NATIVE.get("deps") or {}).values():
@@ -75,7 +78,7 @@ def sibling_checkouts():
             checkout(dep, dep["checkout_as"])
 
 
-def build_native():
+def build_native(platform):
     STAGING.mkdir(exist_ok=True)
     kind = NATIVE["kind"]
     sibling_checkouts()
@@ -90,13 +93,15 @@ def build_native():
         # scripts/build-wheel.py validates it against the pins and the actual binary.
         run([sys.executable, ROOT / "scripts/build-native-receipt.py", "--rust-source", rust,
              "--target-dir", SOURCES / "target", "--out-dir", STAGING,
-             "--library-name", library_file(NATIVE["library_stem"])], "build-native")
+             "--pins", platform.pin_path], "build-native", timeout=14400)
     elif kind == "cargo-build":
         pass  # the package's own wheel builder runs cargo itself
     else:
         raise SystemExit(f"unknown native kind {kind}")
     (STAGING / "receipt.json").write_text(json.dumps({
-        "rust_revision": NATIVE["revision"], "files": {p.name: digest(p) for p in STAGING.rglob("*") if p.is_file()}},
+        "platform": platform.id,
+        "rust_revision": NATIVE["revision"],
+        "files": {p.name: digest(p) for p in STAGING.rglob("*") if p.is_file()}},
         indent=2) + "\n")
 
 
@@ -106,12 +111,12 @@ def build_python():
     env_dir = ROOT / ".ci-build-venv"
     python = env_dir / ("Scripts/python.exe" if sys.platform == "win32" else "bin/python")
     if not python.exists():
-        venv.EnvBuilder(with_pip=True, clear=True).create(env_dir)
+        venv.EnvBuilder(with_pip=True, clear=True, symlinks=sys.platform != "win32").create(env_dir)
         run([python, "-m", "pip", "install", "--quiet", "setuptools>=61", "wheel"], "build-env")
     return python
 
 
-def _build_wheel(dist):
+def _build_wheel(dist, platform):
     dist.mkdir(parents=True, exist_ok=True)
     py = build_python()
     if NATIVE is None:
@@ -126,44 +131,62 @@ def _build_wheel(dist):
         shutil.copytree(STAGING / "_native", native_dir(), dirs_exist_ok=True)
         run([py, "-m", "pip", "wheel", "--no-deps", "--no-build-isolation", "-w", dist, ROOT], "wheel")
     elif kind == "prebuilt-library":
-        library = STAGING / library_file(NATIVE["library_stem"])
+        library = STAGING / platform.library
         run([py, ROOT / "scripts/build-wheel.py", "--rust-source", rust, "--library", library,
              "--cargo-metadata", STAGING / "cargo-metadata.json", "--build-receipt", STAGING / "build-receipt.json",
-             "--wheel-dir", dist], "wheel")
+             "--pins", platform.pin_path, "--wheel-dir", dist], "wheel")
     elif kind == "cargo-build":
         run([py, ROOT / "scripts/build-wheel.py", "--rust-source", rust,
              "--target-dir", SOURCES / "target", "--wheel-dir", dist], "wheel")
 
 
-def build_wheel(dist):
-    _build_wheel(dist)
-    # linux_* -> the manylinux policy auditwheel measures; twine check; tag listing.
+def build_wheel(dist, platform):
+    if dist.exists():
+        shutil.rmtree(dist)
+    _build_wheel(dist, platform)
+    # linux_<arch> / linux_musl_<arch> -> the manylinux2014/musllinux_1_2 policy the
+    # native library actually needs (auditwheel-measured), retagged to the explicit
+    # release tags; twine check; tag listing.
     # The pinned tools need Python >= 3.10, so CI can name a separate interpreter
     # for them (WHEEL_TOOLS_PYTHON); the wheel itself is py3-none-<platform>.
     tools = os.environ.get("WHEEL_TOOLS_PYTHON") or sys.executable
-    subprocess.run([tools, str(ROOT / "scripts/wheel_tags.py"), str(dist)],
+    subprocess.run([tools, str(ROOT / "scripts/wheel_tags.py"), str(dist), "--pins", str(platform.pin_path)],
                    cwd=ROOT, check=True)
+    wheels = sorted(dist.glob("*.whl"))
+    if len(wheels) != 1:
+        raise SystemExit(f"expected one wheel, found {[w.name for w in wheels]}")
+    (EVIDENCE / "wheel.json").write_text(json.dumps({
+        "platform": platform.id, "wheel": wheels[0].name, "sha256": digest(wheels[0])},
+        indent=2) + "\n")
 
 
 def environment():
     return ROOT / ".ci-venv"
 
 
-def install_wheel():
-    dist = ROOT / "dist"
-    if dist.exists():
-        shutil.rmtree(dist)
-    build_wheel(dist)
-    wheels = sorted(dist.glob("*.whl"))
+def _install_dist_wheel():
+    wheels = sorted((ROOT / "dist").glob("*.whl"))
     if len(wheels) != 1:
         raise SystemExit(f"expected one wheel, found {[w.name for w in wheels]}")
     if environment().exists():
         shutil.rmtree(environment())
-    venv.EnvBuilder(with_pip=True, clear=True).create(environment())
+    venv.EnvBuilder(with_pip=True, clear=True, symlinks=sys.platform != "win32").create(environment())
     python = environment() / ("Scripts/python.exe" if sys.platform == "win32" else "bin/python")
     extra = json.loads(os.environ.get("CI_EXTRA_WHEELS", "[]"))  # e.g. unitsml needs the asciiunits wheel
     run([python, "-m", "pip", "install", "--no-index", *extra, wheels[0]], "install")
-    (EVIDENCE / "wheel.json").write_text(json.dumps({"wheel": wheels[0].name, "sha256": digest(wheels[0])}, indent=2) + "\n")
+
+
+def install_wheel(platform):
+    dist = ROOT / "dist"
+    build_wheel(dist, platform)
+    _install_dist_wheel()
+
+
+def install_dist():
+    dist = ROOT / "dist"
+    if not any(dist.glob("*.whl")):
+        raise SystemExit(f"no built wheel in {dist}")
+    _install_dist_wheel()
 
 
 def test_installed():
@@ -205,9 +228,19 @@ print('seals ok')
 
 def main():
     cli = argparse.ArgumentParser(description=__doc__)
-    cli.add_argument("step", choices=("build-native", "install-wheel", "test-installed"))
-    step = cli.parse_args().step
-    {"build-native": build_native, "install-wheel": install_wheel, "test-installed": test_installed}[step]()
+    cli.add_argument("step", choices=("build-native", "build-wheel", "install-wheel", "install-dist", "test-installed"))
+    cli.add_argument("--platform", help="matrix cell id, platform tag or pin file; default: this host")
+    args = cli.parse_args()
+    if args.step == "build-native":
+        build_native(platforms.pin_for(args.platform))
+    elif args.step == "build-wheel":
+        build_wheel(ROOT / "dist", platforms.pin_for(args.platform))
+    elif args.step == "install-wheel":
+        install_wheel(platforms.pin_for(args.platform))
+    elif args.step == "install-dist":
+        install_dist()
+    else:
+        test_installed()
 
 
 if __name__ == "__main__":

@@ -2,9 +2,14 @@
 
 The receipt records what CI actually built: source commit, Cargo.lock hash, target and
 platform, compiler and Cargo versions, the exact build invocation, and the resulting
-library hash. scripts/build-wheel.py --build-receipt validates this receipt against
-the repository pins and the actual binary before packing. It does not replace the pinned
-library_sha256 path for historical source pins; current public pins require a build receipt.
+library hash. The platform record (target triple(s), platform tag, library name,
+feature set, optional RUSTFLAGS and metadata filter platform) comes from the sealed
+platform pin file (--pins). Cross targets compile with `cargo build --target <triple>`;
+multi-target pins (macOS universal2) build each slice and combine them with `lipo`.
+scripts/build-wheel.py --build-receipt validates this receipt against the repository
+pins and the actual binary before packing. It does not replace the pinned
+library_sha256 path for historical source pins; current public pins require a build
+receipt.
 """
 
 import argparse
@@ -16,7 +21,8 @@ from pathlib import Path
 import shutil
 import subprocess
 import sys
-import sysconfig
+
+import platforms
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -31,10 +37,10 @@ def main():
     cli.add_argument("--target-dir", required=True, type=Path)
     cli.add_argument("--out-dir", required=True, type=Path)
     cli.add_argument("--pins", type=Path, default=ROOT / "native-source.json")
-    cli.add_argument("--library-name", required=True, help="cdylib file name, e.g. libomml.so")
     args = cli.parse_args()
     source = args.rust_source.resolve()
     pins = json.loads(args.pins.read_bytes())
+    library_name = pins["library"]
     revision = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=source, text=True).strip()
     if revision != pins["native_source_commit"]:
         raise SystemExit(f"refusing to build: checkout is {revision}, pinned {pins['native_source_commit']}")
@@ -43,25 +49,54 @@ def main():
     lock = digest(source / "Cargo.lock")
     if lock != pins["cargo_lock_sha256"]:
         raise SystemExit(f"refusing to build: Cargo.lock {lock} differs from pinned {pins['cargo_lock_sha256']}")
-    library_name = args.library_name
     rustc = subprocess.check_output(["rustc", "-vV"], text=True)
-    host = next(l.removeprefix("host: ") for l in rustc.splitlines() if l.startswith("host: "))
+    host = next(line.removeprefix("host: ") for line in rustc.splitlines() if line.startswith("host: "))
     cargo = subprocess.check_output(["cargo", "-V"], text=True).strip()
+    targets = pins.get("targets") or [pins["target"]]
     target = args.target_dir.resolve()
-    invocation = ["cargo", "build", "--locked", "--release", "--lib"]
-    for feature in pins.get("features", []):
-        invocation += ["--features", feature]
     env = dict(os.environ, CARGO_TARGET_DIR=str(target))
-    subprocess.run(invocation, cwd=source, env=env, check=True)
-    built = target / "release" / library_name
-    if not built.is_file():
-        raise SystemExit(f"cargo did not produce {library_name}")
+    # Cross images preset CARGO_BUILD_TARGET; the invocation names --target explicitly.
+    env.pop("CARGO_BUILD_TARGET", None)
+    if pins.get("rustflags"):
+        env["RUSTFLAGS"] = (env.get("RUSTFLAGS", "") + " " + pins["rustflags"]).strip()
+    invocations = []
+    slices = []
+    for triple in targets:
+        invocation = ["cargo", "build", "--locked", "--release", "--lib"]
+        for feature in pins.get("features", []):
+            invocation += ["--features", feature]
+        if triple == host:
+            built = target / "release" / library_name
+        else:
+            if not shutil.which("rustup"):
+                raise SystemExit(
+                    f"refusing to build: target {triple} differs from host {host} and rustup is unavailable")
+            subprocess.run(["rustup", "target", "add", triple], check=True)
+            invocation += ["--target", triple]
+            built = target / triple / "release" / library_name
+        subprocess.run(invocation, cwd=source, env=env, check=True)
+        if not built.is_file():
+            raise SystemExit(f"cargo did not produce {library_name} for {triple}")
+        slices.append(built)
+        invocations.append(invocation)
     out = args.out_dir.resolve()
     out.mkdir(parents=True, exist_ok=True)
     library = out / library_name
-    shutil.copy2(built, library)
+    if len(slices) == 1:
+        shutil.copy2(slices[0], library)
+    else:
+        if not all(triple.endswith("-apple-darwin") for triple in targets) or not shutil.which("lipo"):
+            raise SystemExit("multi-target builds are only supported as lipo-built macOS universal dylibs")
+        subprocess.run(["lipo", "-create", *[str(point) for point in slices],
+                        "-output", str(library)], check=True)
+    try:
+        platforms.verify_library(library, pins)
+    except ValueError as error:
+        raise SystemExit(f"refusing to emit native library: {error}")
     metadata = out / "cargo-metadata.json"
-    metadata_command = ["cargo", "metadata", "--locked", "--format-version", "1", "--filter-platform", host]
+    metadata_target = pins.get("metadata_target") or pins["target"]
+    metadata_command = ["cargo", "metadata", "--locked", "--format-version", "1",
+                        "--filter-platform", metadata_target]
     for feature in pins.get("features", []):
         metadata_command += ["--features", feature]
     metadata.write_bytes(subprocess.check_output(metadata_command, cwd=source, env=env))
@@ -71,16 +106,21 @@ def main():
                        "version": platform.version(), "machine": platform.machine(), "python": sys.version},
         "native_source_commit": revision,
         "cargo_lock_sha256": lock,
-        "platform_tag": sysconfig.get_platform().replace("-", "_").replace(".", "_"),
-        "target": host,
+        "platform_tag": pins["platform_tag"],
+        "target": pins["target"],
+        "targets": targets,
+        "metadata_target": metadata_target,
+        "rustflags": pins.get("rustflags"),
         "rustc": rustc.strip().splitlines()[0],
         "rustc_verbose": rustc.strip(),
         "cargo": cargo,
-        "invocation": invocation,
+        "invocation": invocations[0] if len(invocations) == 1 else invocations,
         "metadata_invocation": metadata_command,
         "profile": "release",
         "library": library_name,
         "library_sha256": digest(library),
+        "slices": [{"target": triple, "sha256": digest(point)}
+                   for triple, point in zip(targets, slices)],
         "cargo_metadata_sha256": digest(metadata),
     }
     (out / "build-receipt.json").write_text(json.dumps(receipt, indent=2) + "\n")

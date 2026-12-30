@@ -17,7 +17,13 @@ class NativeDistribution(Distribution):
 
 class NativeWheel(bdist_wheel):
     def get_tag(self):
-        return "py3", "none", sysconfig.get_platform().replace("-", "_").replace(".", "_")
+        receipt = os.environ.get("OMML_NATIVE_RECEIPT")
+        platform = None
+        if receipt and Path(receipt).is_file():
+            platform = json.loads(Path(receipt).read_bytes()).get("platform_tag")
+        if not platform:
+            platform = sysconfig.get_platform().replace("-", "_").replace(".", "_")
+        return "py3", "none", platform
 
 
 class BuildNative(build_py):
@@ -31,8 +37,9 @@ class BuildNative(build_py):
         info = json.loads(receipt.read_bytes())
         if binary.name != info["library"] or sha256(binary.read_bytes()).hexdigest() != info["sha256"]:
             raise RuntimeError("Native library disagrees with its receipt")
-        platform = sysconfig.get_platform().replace("-", "_").replace(".", "_")
-        if info["platform_tag"] != platform:
+        platform = info.get("platform_tag")
+        target = os.environ.get("OMML_WHEEL_PLATFORM")
+        if not platform or (target is not None and platform != target):
             raise RuntimeError("Native library receipt targets another platform")
         native = Path(self.build_lib) / "omml" / "_native"
         native.mkdir(parents=True, exist_ok=True)

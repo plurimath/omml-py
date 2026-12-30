@@ -11,6 +11,27 @@ attribute location. Source scalar bindings preserve OMML coordinate and
 integer representations. DateTime uses a qualified ISO input profile;
 Ruby's broader DateTime.parse language is outside that profile.
 
+Release wheels cover 14 platforms (`scripts/platforms.py`), each sealed by its
+own pin at the repository root: `native-source.json` is the default
+`linux_x86_64` pin, and every other cell has
+`native-source.<platform_tag>.json`. Each pin carries the shared provenance
+pins (source commit, Cargo.lock digest, dependency revisions, bundled data,
+features) plus the target triple(s), the cdylib name (`libomml.so`,
+`libomml.dylib`, `omml.dll`), the receipt platform tag the wheel is built with
+(`linux_<arch>`, `linux_musl_<arch>`, `macosx_11_0_universal2`, `win_*`) and
+the explicit release platform tags (`manylinux2014_<arch>` /
+`manylinux_2_17_<arch>` pair, `musllinux_1_2_<arch>`,
+`macosx_11_0_universal2`, `win_*`). `scripts/ci.py` steps accept
+`--platform <cell|tag|pin>` and default to the host's cell.
+
+The native cdylib is built from the pinned source inside each platform's own
+environment: pinned manylinux2014/musllinux containers (rust-cross images for
+ppc64le/s390x/armv7l gnu) for Linux, native runners for Windows and macOS
+(where both slices are built and `lipo`d into one universal2 `libomml.dylib`).
+Linux wheels are auditwheel-checked against the required `manylinux_2_17` or
+`musllinux_1_2` policy and retagged to the explicit release platform tags; no
+wheel leaves the build with a `linux_*` tag.
+
 Windows x86_64 wheels use the independently sealed `native-source.win_amd64.json`
 and bundle `omml.dll`. The qualified production build uses
 `--config profile.dev.package.omml-rs.opt-level=1` with debug information and

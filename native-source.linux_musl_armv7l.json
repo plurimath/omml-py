@@ -1,0 +1,31 @@
+{
+  "native_source_commit": "a7cb82499e9bf17a06fafe6b047bdd253fae4176",
+  "cargo_lock_sha256": "dd493ca417441218a5a221dd3fad08c62a033ecd3b4095085dc9815b760d06c1",
+  "native_source_dependencies": {
+    "lutaml-rs": "02340c77d8034826f285927520eda83cb89d4955"
+  },
+  "native_data": {
+    "omml-rs": {
+      "model/runtime-graph-v1.json": "ed54e558b492ef46211d0df66c77b496aab33d1b43a42d277948023bde04bb5d"
+    }
+  },
+  "features": [
+    "model-serde"
+  ],
+  "platform": "musllinux-armv7l",
+  "platform_tag": "linux_musl_armv7l",
+  "wheel_platform_tags": [
+    "musllinux_1_2_armv7l"
+  ],
+  "library": "libomml.so",
+  "target": "armv7-alpine-linux-musleabihf",
+  "metadata_target": "armv7-unknown-linux-musleabihf",
+  "chrono_archive": {
+    "version": "0.4.42",
+    "sha256": "145052bdd345b87320e369255277e3fb5152762ad123a901ef5c262dd38fe8d2",
+    "yanked": false
+  },
+  "ruby_oracle_fixture_sha256": "c2c9b52ecb57bc194b19cf5fbfdff62f9d22beac30873473f7f5435b7fee586e",
+  "model_count": 186,
+  "binary_policy": "Build the exact public source on this platform and require a verified source, lock, binary and metadata build receipt. Historical prebuilt pins remain under ci/historical-native-pins."
+}
