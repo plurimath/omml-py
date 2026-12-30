@@ -1,43 +1,130 @@
 name: Wheels
 
-# Builds one release wheel per platform from the pinned native core (the
-# same stage ci.yml proves on every push), replays the repository fixtures
-# against the installed wheel, and uploads it as a workflow artifact.
-# Publishing to PyPI is the separate, owner-gated publish.yml.
+# Builds the 14-platform release wheel matrix from the pinned omml-rs source
+# and uploads each wheel as a workflow artifact. Publishing to PyPI is the
+# separate, owner-gated publish.yml (trusted publishing), which downloads the
+# artifacts matching `wheels-*`.
+#
+# The package is pure Python apart from the vendored ctypes cdylib, so every
+# wheel is built as `py3-none-<platform tag>` from its embedded build receipt
+# and carries the receipt (build-info.json), the dependency licenses and the
+# fixture tests. The platform matrix matches the fleet reference
+# (parsanol-py / semalume-py):
+#
+#   macOS       macosx_11_0_universal2 (aarch64 + x86_64 dylibs, lipo'd; built on the
+#               Intel runner because hosted macOS arm64 capacity is constrained)
+#   Linux glibc manylinux2014_<arch>.manylinux_2_17_<arch>
+#               x86_64 i686 aarch64 armv7l ppc64le s390x
+#   Linux musl  musllinux_1_2_<arch>
+#               x86_64 i686 aarch64 armv7l
+#   Windows     win_amd64 win32 win_arm64
+#
+# Every Linux leg compiles the library inside the pinned container for its
+# platform, so the container userland IS the build environment:
+#
+#   x86_64 / i686 / aarch64 gnu and x86_64 / i686 / aarch64 musl
+#                   native pypa manylinux2014/musllinux_1_2 containers
+#                   (i686 and ARMv7 containers run under the images'
+#                   linux32 entrypoint; armv7l musl is emulated under qemu)
+#   ppc64le / s390x / armv7l gnu
+#                   cross-built in the rust-cross manylinux2014-cross image
+#                   (glibc 2.17 sysroot), then smoked under qemu in the
+#                   target pypa image
+#
+# The `native` job builds the sealed native stage (.native) for each platform
+# pin; the `installed` job rebuilds the wheel from that artifact, verifies its
+# receipt, measures the Linux compatibility with auditwheel and retags the
+# wheel to the explicit release platform tags (never linux_*), smokes the
+# installed wheel where a target Python can run, and uploads `wheels-<dist>`.
 
 on:
   workflow_dispatch:
   workflow_call:
   pull_request:
     paths:
+      - 'pyproject.toml'
+      - 'setup.py'
+      - 'src/**'
+      - 'tests/**'
+      - 'scripts/**'
+      - 'native-source*.json'
+      - 'ci/native-source.json'
       - '.github/workflows/wheels.yml'
-      - '.github/workflows/publish.yml'
 
 permissions:
   contents: read
 
+concurrency:
+  group: wheels-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
+  # -- native stage: one sealed library per platform pin --------------------
   native:
-    name: Native stage (${{ matrix.os }})
+    name: Native (${{ matrix.dist }})
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 90
+    timeout-minutes: ${{ matrix.timeout || 90 }}
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-22.04, windows-latest]
+        include:
+          # manylinux2014 (manylinux_2_17) — pypa containers build natively for
+          # x86_64/i686/aarch64; rust-cross images cross-compile the rest.
+          - { dist: manylinux-x86_64, platform: manylinux-x86_64, os: ubuntu-22.04, image: 'quay.io/pypa/manylinux2014_x86_64:2026.12.19-1', docker_platform: linux/amd64, python_path: /opt/python/cp312-cp312/bin, host: false, cross: false }
+          - { dist: manylinux-i686, platform: manylinux-i686, os: ubuntu-22.04, image: 'quay.io/pypa/manylinux2014_i686:2026.12.19-1', docker_platform: linux/386, python_path: /opt/python/cp312-cp312/bin, host: false, cross: false }
+          - { dist: manylinux-aarch64, platform: manylinux-aarch64, os: ubuntu-24.04-arm, image: 'quay.io/pypa/manylinux2014_aarch64:2026.12.19-1', docker_platform: linux/arm64, python_path: /opt/python/cp312-cp312/bin, host: false, cross: false }
+          - { dist: manylinux-ppc64le, platform: manylinux-ppc64le, os: ubuntu-22.04, image: 'ghcr.io/rust-cross/manylinux2014-cross:ppc64le', docker_platform: linux/amd64, host: false, cross: false }
+          - { dist: manylinux-s390x, platform: manylinux-s390x, os: ubuntu-22.04, image: 'ghcr.io/rust-cross/manylinux2014-cross:s390x', docker_platform: linux/amd64, host: false, cross: false }
+          - { dist: manylinux-armv7l, platform: manylinux-armv7l, os: ubuntu-22.04, image: 'ghcr.io/rust-cross/manylinux2014-cross:armv7', docker_platform: linux/amd64, host: false, cross: false }
+          # musllinux_1_2 — pypa musllinux containers (armv7l under qemu).
+          - { dist: musllinux-x86_64, platform: musllinux-x86_64, os: ubuntu-22.04, image: 'quay.io/pypa/musllinux_1_2_x86_64:2026.12.19-1', docker_platform: linux/amd64, python_path: /opt/python/cp312-cp312/bin, host: false, cross: false }
+          - { dist: musllinux-i686, platform: musllinux-i686, os: ubuntu-22.04, image: 'quay.io/pypa/musllinux_1_2_i686:2026.12.19-1', docker_platform: linux/386, python_path: /opt/python/cp312-cp312/bin, host: false, cross: false }
+          - { dist: musllinux-aarch64, platform: musllinux-aarch64, os: ubuntu-24.04-arm, image: 'quay.io/pypa/musllinux_1_2_aarch64:2026.12.19-1', docker_platform: linux/arm64, python_path: /opt/python/cp312-cp312/bin, host: false, cross: false }
+          - { dist: musllinux-armv7l, platform: musllinux-armv7l, os: ubuntu-22.04, image: 'quay.io/pypa/musllinux_1_2_armv7l:2026.12.19-1', docker_platform: linux/arm/v7, python_path: /opt/python/cp312-cp312/bin, qemu: true, timeout: 240, host: false, cross: false }
+          # macOS universal2 and Windows — native runners.
+          - { dist: macos-universal, platform: macos-universal, os: macos-15-intel, host: true }
+          - { dist: win-amd64, platform: win-amd64, os: windows-2022, host: true }
+          - { dist: win-x86, platform: win-x86, os: windows-2022, host: true }
+          - { dist: win-arm64, platform: win-arm64, os: windows-11-arm, host: true }
     steps:
       - uses: actions/checkout@v4
+      - name: Set up QEMU
+        if: matrix.qemu
+        uses: docker/setup-qemu-action@v3
+        with:
+          platforms: all
       - uses: actions/setup-python@v5
+        if: matrix.host
         with:
           python-version: '3.12'
       - uses: dtolnay/rust-toolchain@stable
+        if: matrix.host
         with:
           toolchain: '1.95.0'
-      - name: Build the pinned public native library once
-        run: python scripts/ci.py build-native
+      - name: Build the pinned native library in the target container
+        if: ${{ !matrix.host }}
+        shell: bash
+        env:
+          OMML_PLATFORM: ${{ matrix.platform }}
+          OMML_PYTHON_PATH: ${{ matrix.python_path }}
+        run: |
+          docker run --rm --platform "${{ matrix.docker_platform }}" \
+            -e OMML_PLATFORM -e OMML_PYTHON_PATH \
+            -v "$GITHUB_WORKSPACE":/io -w /io \
+            "${{ matrix.image }}" \
+            bash -c '
+              set -euo pipefail
+              export PATH="${OMML_PYTHON_PATH:+$OMML_PYTHON_PATH:}$PATH"
+              bash scripts/container-rust.sh
+              export PATH="$HOME/.cargo/bin:$PATH"
+              python3 scripts/ci.py build-native --platform "$OMML_PLATFORM"
+            '
+      - name: Build the pinned native library on the host
+        if: matrix.host
+        run: python scripts/ci.py build-native --platform ${{ matrix.platform }}
       - uses: actions/upload-artifact@v4
         with:
-          name: native-${{ matrix.os }}
+          name: native-${{ matrix.dist }}
           include-hidden-files: true
           path: .native/*
           if-no-files-found: error
@@ -45,44 +132,136 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: native-evidence-${{ matrix.os }}
+          name: native-evidence-${{ matrix.dist }}
           path: .ci-evidence/*
           include-hidden-files: true
           if-no-files-found: warn
           retention-days: 3
+
+  # -- installed wheels: build from the native stage, verify, tag, smoke ----
   installed:
-    name: Release wheel (${{ matrix.os }}, Python ${{ matrix.python }})
+    name: Release wheel (${{ matrix.dist }})
     needs: native
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 20
+    timeout-minutes: ${{ matrix.timeout || 90 }}
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-22.04, windows-latest]
-        python: ['3.12']
+        include:
+          # Native-arch Linux cells: the wheel is built, auditwheel-verified,
+          # retagged, installed and smoked inside the same pinned container
+          # image as the native stage (same workspace mount and home paths, so
+          # the uploaded native receipt and cargo metadata stay valid).
+          - { dist: manylinux-x86_64, platform: manylinux-x86_64, os: ubuntu-22.04, image: 'quay.io/pypa/manylinux2014_x86_64:2026.12.19-1', docker_platform: linux/amd64, python_path: /opt/python/cp312-cp312/bin, host: false, cross: false }
+          - { dist: manylinux-i686, platform: manylinux-i686, os: ubuntu-22.04, image: 'quay.io/pypa/manylinux2014_i686:2026.12.19-1', docker_platform: linux/386, python_path: /opt/python/cp312-cp312/bin, host: false, cross: false }
+          - { dist: manylinux-aarch64, platform: manylinux-aarch64, os: ubuntu-24.04-arm, image: 'quay.io/pypa/manylinux2014_aarch64:2026.12.19-1', docker_platform: linux/arm64, python_path: /opt/python/cp312-cp312/bin, host: false, cross: false }
+          # Cross-only cells: wheel built in the rust-cross image, smoked under
+          # qemu in the target pypa image.
+          - { dist: manylinux-ppc64le, platform: manylinux-ppc64le, os: ubuntu-22.04, image: 'ghcr.io/rust-cross/manylinux2014-cross:ppc64le', docker_platform: linux/amd64, host: false, cross: true, qemu: true, smoke_image: 'quay.io/pypa/manylinux2014_ppc64le:2026.12.19-1', smoke_platform: linux/ppc64le, smoke_python_path: /opt/python/cp312-cp312/bin }
+          - { dist: manylinux-s390x, platform: manylinux-s390x, os: ubuntu-22.04, image: 'ghcr.io/rust-cross/manylinux2014-cross:s390x', docker_platform: linux/amd64, host: false, cross: true, qemu: true, smoke_image: 'quay.io/pypa/manylinux2014_s390x:2026.12.19-1', smoke_platform: linux/s390x, smoke_python_path: /opt/python/cp312-cp312/bin }
+          - { dist: manylinux-armv7l, platform: manylinux-armv7l, os: ubuntu-22.04, image: 'ghcr.io/rust-cross/manylinux2014-cross:armv7', docker_platform: linux/amd64, host: false, cross: true, qemu: true, smoke_image: 'quay.io/pypa/manylinux_2_31_armv7l:2026.12.19-1', smoke_platform: linux/arm/v7, smoke_python_path: /opt/python/cp312-cp312/bin }
+          # musllinux cells — same musllinux image as the native stage.
+          - { dist: musllinux-x86_64, platform: musllinux-x86_64, os: ubuntu-22.04, image: 'quay.io/pypa/musllinux_1_2_x86_64:2026.12.19-1', docker_platform: linux/amd64, python_path: /opt/python/cp312-cp312/bin, host: false, cross: false }
+          - { dist: musllinux-i686, platform: musllinux-i686, os: ubuntu-22.04, image: 'quay.io/pypa/musllinux_1_2_i686:2026.12.19-1', docker_platform: linux/386, python_path: /opt/python/cp312-cp312/bin, host: false, cross: false }
+          - { dist: musllinux-aarch64, platform: musllinux-aarch64, os: ubuntu-24.04-arm, image: 'quay.io/pypa/musllinux_1_2_aarch64:2026.12.19-1', docker_platform: linux/arm64, python_path: /opt/python/cp312-cp312/bin, host: false, cross: false }
+          - { dist: musllinux-armv7l, platform: musllinux-armv7l, os: ubuntu-22.04, image: 'quay.io/pypa/musllinux_1_2_armv7l:2026.12.19-1', docker_platform: linux/arm/v7, python_path: /opt/python/cp312-cp312/bin, qemu: true, timeout: 120, host: false, cross: false }
+          # macOS universal2 and Windows — native runners; the host Python
+          # installs and smokes the wheel.
+          - { dist: macos-universal, platform: macos-universal, os: macos-15-intel, host: true, python_arch: host }
+          - { dist: win-amd64, platform: win-amd64, os: windows-2022, host: true, python_arch: host }
+          - { dist: win-x86, platform: win-x86, os: windows-2022, host: true, python_arch: x86 }
+          - { dist: win-arm64, platform: win-arm64, os: windows-11-arm, host: true, python_arch: host }
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: ${{ matrix.python }}
       - uses: actions/download-artifact@v4
         with:
-          name: native-${{ matrix.os }}
+          name: native-${{ matrix.dist }}
           path: .native
+      - name: Set up QEMU
+        if: matrix.qemu
+        uses: docker/setup-qemu-action@v3
+        with:
+          platforms: all
+      - name: Build and smoke the release wheel in the target container
+        if: ${{ !matrix.host && !matrix.cross }}
+        shell: bash
+        env:
+          OMML_PLATFORM: ${{ matrix.platform }}
+          OMML_PYTHON_PATH: ${{ matrix.python_path }}
+        run: |
+          docker run --rm --platform "${{ matrix.docker_platform }}" \
+            -e OMML_PLATFORM -e OMML_PYTHON_PATH \
+            -v "$GITHUB_WORKSPACE":/io -w /io \
+            "${{ matrix.image }}" \
+            bash -c '
+              set -euo pipefail
+              export PATH="${OMML_PYTHON_PATH:+$OMML_PYTHON_PATH:}$PATH"
+              bash scripts/container-rust.sh
+              export PATH="$HOME/.cargo/bin:$PATH"
+              python3 scripts/ci.py install-wheel --platform "$OMML_PLATFORM"
+              python3 scripts/ci.py test-installed
+            '
+      - name: Build the release wheel in the cross container
+        if: matrix.cross
+        shell: bash
+        env:
+          OMML_PLATFORM: ${{ matrix.platform }}
+        run: |
+          docker run --rm --platform "${{ matrix.docker_platform }}" \
+            -e OMML_PLATFORM \
+            -v "$GITHUB_WORKSPACE":/io -w /io \
+            "${{ matrix.image }}" \
+            bash -c '
+              set -euo pipefail
+              bash scripts/container-rust.sh
+              export PATH="$HOME/.cargo/bin:$PATH"
+              python3 scripts/ci.py build-wheel --platform "$OMML_PLATFORM"
+            '
+      - name: Smoke the cross-built wheel under QEMU
+        if: matrix.cross
+        shell: bash
+        env:
+          OMML_SMOKE_PYTHON_PATH: ${{ matrix.smoke_python_path }}
+        run: |
+          docker run --rm --platform "${{ matrix.smoke_platform }}" \
+            -e OMML_SMOKE_PYTHON_PATH \
+            -v "$GITHUB_WORKSPACE":/io -w /io \
+            "${{ matrix.smoke_image }}" \
+            bash -c '
+              set -euo pipefail
+              export PATH="$OMML_SMOKE_PYTHON_PATH:$PATH"
+              python3 scripts/ci.py install-dist
+              python3 scripts/ci.py test-installed
+            '
+      - uses: actions/setup-python@v5
+        if: matrix.host && matrix.python_arch == 'host'
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-python@v5
+        if: matrix.host && matrix.python_arch != 'host'
+        with:
+          python-version: '3.12'
+          architecture: ${{ matrix.python_arch }}
+      - uses: dtolnay/rust-toolchain@stable
+        if: matrix.host
+        with:
+          toolchain: '1.95.0'
       - name: Build the wheel and install it in a fresh environment
-        run: python scripts/ci.py install-wheel
+        if: matrix.host
+        run: python scripts/ci.py install-wheel --platform ${{ matrix.platform }}
       - name: Test every repository fixture against the installed wheel
+        if: matrix.host
         run: python scripts/ci.py test-installed
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: evidence-${{ matrix.os }}-${{ matrix.python }}
+          name: evidence-${{ matrix.dist }}
           include-hidden-files: true
           path: .ci-evidence/*
           if-no-files-found: warn
           retention-days: 7
       - uses: actions/upload-artifact@v4
         with:
-          name: wheels-${{ matrix.os }}
+          name: wheels-${{ matrix.dist }}
           path: dist/omml-*.whl
           if-no-files-found: error
