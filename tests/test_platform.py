@@ -18,7 +18,8 @@ class InstalledPlatform(unittest.TestCase):
         self.assertEqual(omml._expected_library("linux_musl_x86_64"), "libomml.so")
         self.assertEqual(omml._expected_library("linux_x86_64"), "libomml.so")
         self.assertEqual(omml._expected_library("macosx_11_0_universal2"), "libomml.dylib")
-        self.assertIsNone(omml._expected_library("linux_sparc64"))
+        self.assertIsNone(omml._expected_library("bogus_platform"))
+        self.assertIsNone(omml._expected_library(None))
 
     def test_bundled_native_matches_installed_wheel_platform(self):
         omml.Runtime()
