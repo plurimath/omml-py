@@ -11,7 +11,8 @@ name: Wheels
 # fixture tests. The platform matrix matches the fleet reference
 # (parsanol-py / semalume-py):
 #
-#   macOS       macosx_11_0_universal2 (aarch64 + x86_64 dylibs, lipo'd)
+#   macOS       macosx_11_0_universal2 (aarch64 + x86_64 dylibs, lipo'd; built on the
+#               Intel runner because hosted macOS arm64 capacity is constrained)
 #   Linux glibc manylinux2014_<arch>.manylinux_2_17_<arch>
 #               x86_64 i686 aarch64 armv7l ppc64le s390x
 #   Linux musl  musllinux_1_2_<arch>
@@ -81,7 +82,7 @@ jobs:
           - { dist: musllinux-aarch64, platform: musllinux-aarch64, os: ubuntu-24.04-arm, image: 'quay.io/pypa/musllinux_1_2_aarch64:2026.12.19-1', docker_platform: linux/arm64, python_path: /opt/python/cp312-cp312/bin, host: false, cross: false }
           - { dist: musllinux-armv7l, platform: musllinux-armv7l, os: ubuntu-22.04, image: 'quay.io/pypa/musllinux_1_2_armv7l:2026.12.19-1', docker_platform: linux/arm/v7, python_path: /opt/python/cp312-cp312/bin, qemu: true, timeout: 240, host: false, cross: false }
           # macOS universal2 and Windows — native runners.
-          - { dist: macos-universal, platform: macos-universal, os: macos-15, host: true }
+          - { dist: macos-universal, platform: macos-universal, os: macos-15-intel, host: true }
           - { dist: win-amd64, platform: win-amd64, os: windows-2022, host: true }
           - { dist: win-x86, platform: win-x86, os: windows-2022, host: true }
           - { dist: win-arm64, platform: win-arm64, os: windows-11-arm, host: true }
@@ -166,7 +167,7 @@ jobs:
           - { dist: musllinux-armv7l, platform: musllinux-armv7l, os: ubuntu-22.04, image: 'quay.io/pypa/musllinux_1_2_armv7l:2026.12.19-1', docker_platform: linux/arm/v7, python_path: /opt/python/cp312-cp312/bin, qemu: true, timeout: 120, host: false, cross: false }
           # macOS universal2 and Windows — native runners; the host Python
           # installs and smokes the wheel.
-          - { dist: macos-universal, platform: macos-universal, os: macos-15, host: true, python_arch: host }
+          - { dist: macos-universal, platform: macos-universal, os: macos-15-intel, host: true, python_arch: host }
           - { dist: win-amd64, platform: win-amd64, os: windows-2022, host: true, python_arch: host }
           - { dist: win-x86, platform: win-x86, os: windows-2022, host: true, python_arch: x86 }
           - { dist: win-arm64, platform: win-arm64, os: windows-11-arm, host: true, python_arch: host }
