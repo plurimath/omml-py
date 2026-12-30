@@ -6,9 +6,11 @@ pre-auditwheel tags are `linux_<arch>` (glibc) or `linux_musl_<arch>` (musl), an
 `macosx_11_0_universal2` / `win_*` for the host platforms. These wheels ship a
 ctypes-loaded native library, so their real Linux compatibility is set by the
 glibc/musl version that library needs. `auditwheel show` measures it; the measured
-policy must equal the policy the platform pin requires (`manylinux_2_17_<arch>` for
-the manylinux2014 cells, `musllinux_1_2_<arch>` for the musllinux cells). The wheel
-is then retagged to the explicit release platform tags from the pin: the dual
+policy must fit the policy the platform pin requires: same libc family and
+architecture, and no newer glibc/musl requirement (`manylinux_2_17_<arch>` for the
+manylinux2014 cells, `musllinux_1_2_<arch>` for the musllinux cells; a 32-bit
+manylinux library may measure only `manylinux_2_5_<arch>` symbols). The wheel is then
+retagged to the explicit release platform tags from the pin: the dual
 `manylinux2014_<arch>` / `manylinux_2_17_<arch>` tag pair, or `musllinux_1_2_<arch>`.
 A wheel still carrying a `linux_*` tag, or any platform tag outside the release
 matrix, fails here instead of at upload time.
@@ -45,6 +47,7 @@ TWINE_DEPENDENCIES = [
     "urllib3>=1.26.0",
 ]
 POLICY = re.compile(r"(?:many|musl)linux_\d+_\d+_[a-z0-9_]+")
+POLICY_PARTS = re.compile(r"(manylinux|musllinux)_(\d+)_(\d+)_([a-z0-9_]+)")
 REQUIRED_POLICY = re.compile(r"(?:manylinux_2_17|musllinux_1_2)_[a-z0-9_]+")
 LEGACY_MANYLINUX = {
     "manylinux_2_5": "manylinux1",
@@ -113,6 +116,18 @@ def required_policy(tags):
     return policies[0]
 
 
+def policy_satisfies(measured, required):
+    """Whether a wheel measured as `measured` may carry `required`: same libc family
+    and architecture, and no newer glibc/musl requirement than the release policy."""
+    measured_match = POLICY_PARTS.fullmatch(measured)
+    required_match = POLICY_PARTS.fullmatch(required)
+    if not measured_match or not required_match:
+        return False
+    return (measured_match.group(1, 4) == required_match.group(1, 4)
+            and (int(measured_match.group(2)), int(measured_match.group(3)))
+            <= (int(required_match.group(2)), int(required_match.group(3))))
+
+
 def release_tags(policy):
     """The explicit release platform tags produced for a measured auditwheel policy."""
     if not REQUIRED_POLICY.fullmatch(policy):
@@ -152,15 +167,15 @@ def main():
         if linux:
             measured, report = auditwheel_show(python, wheel)
             required = policy or measured
-            if not REQUIRED_POLICY.fullmatch(required) or measured != required:
+            if not REQUIRED_POLICY.fullmatch(required) or not policy_satisfies(measured, required):
                 sys.stderr.write(json.dumps(report, indent=2) + "\n")
                 raise SystemExit(
                     f"{wheel.name}: wheel requires {measured!r}, release policy is {required!r}")
-            final = set(release_tags(measured))
-            if expected is not None and expected != final:
+            final = set(expected) if expected is not None else set(release_tags(required))
+            if expected is not None and set(release_tags(required)) != expected:
                 raise SystemExit(
                     f"{wheel.name}: pinned wheel_platform_tags {sorted(expected)} disagree with "
-                    f"policy {measured}")
+                    f"policy {required}")
             if current != final:
                 output([python, "-m", "wheel", "tags", "--remove",
                         "--platform-tag", ".".join(sorted(final)), wheel])

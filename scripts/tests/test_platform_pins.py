@@ -166,6 +166,15 @@ class PinSetTests(unittest.TestCase):
         with self.assertRaises(SystemExit):
             wheel_tags.required_policy({"manylinux_2_28_x86_64"})
 
+    def test_measured_policy_must_fit_release_policy(self):
+        self.assertTrue(wheel_tags.policy_satisfies("manylinux_2_17_i686", "manylinux_2_17_i686"))
+        self.assertTrue(wheel_tags.policy_satisfies("manylinux_2_5_i686", "manylinux_2_17_i686"))
+        self.assertTrue(wheel_tags.policy_satisfies("musllinux_1_1_x86_64", "musllinux_1_2_x86_64"))
+        self.assertFalse(wheel_tags.policy_satisfies("manylinux_2_28_x86_64", "manylinux_2_17_x86_64"))
+        self.assertFalse(wheel_tags.policy_satisfies("manylinux_2_17_aarch64", "manylinux_2_17_x86_64"))
+        self.assertFalse(wheel_tags.policy_satisfies("musllinux_1_2_x86_64", "manylinux_2_17_x86_64"))
+        self.assertFalse(wheel_tags.policy_satisfies("linux_i686", "manylinux_2_17_i686"))
+
     def test_musl_pins_carry_libgcc_rpath_and_bundle(self):
         pins = self.pins()
         for platform_id, platform in pins.items():
