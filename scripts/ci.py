@@ -27,7 +27,10 @@ def digest(path):
 def run(command, label, cwd=ROOT, env=None, timeout=3600):
     EVIDENCE.mkdir(exist_ok=True)
     start = time.monotonic()
+    # Decode as UTF-8 explicitly: Windows consoles default to cp1252, and the
+    # wheel builder's output carries UTF-8 (its built-wheel notice is not ASCII).
     result = subprocess.run([str(c) for c in command], cwd=cwd, env=env, text=True,
+                            encoding="utf-8", errors="replace",
                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=timeout)
     (EVIDENCE / f"{label}.log").write_text(result.stdout, encoding="utf-8")
     (EVIDENCE / f"{label}.json").write_text(json.dumps({
