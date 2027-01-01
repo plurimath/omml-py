@@ -1,12 +1,14 @@
 /build/
 /dist/
+target/
+.venv/
 *.egg-info/
 __pycache__/
+*.so
+*.pyd
 # CI working folders
 .ci-evidence/
 .testsuite/
 .ci-venv/
 .ci-build-venv/
-.native/
-.native-src/
 dist/

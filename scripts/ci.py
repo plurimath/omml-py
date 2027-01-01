@@ -1,31 +1,23 @@
-"""Repository-native CI: pinned public native build, wheel, fresh install, installed tests.
+"""Repository-native CI: build the PyO3 extension wheel, install it in a fresh
+environment, and run the installed tests.
 
-Configuration lives in ci/native-source.json. Native sources are fetched from their
-public GitHub repositories at the pinned revision. For local qualification before
-those repositories exist, set CI_LOCAL_SOURCES to a JSON object mapping repository
-names ("owner/name") to local clones that contain the pinned revision.
-
-Each step builds for one platform cell of the wheel matrix (scripts/platforms.py):
---platform accepts a matrix cell id, a platform tag or a pin file name and defaults
-to this host's platform cell. The native library comes from the sealed platform pin
-(native-source*.json), which also fixes the library name, target triple(s), receipt
-platform tag and explicit release wheel tags.
+Configuration lives in ci/native-source.json. The wheel is a PyO3 extension
+(``omml._native``, abi3-py310) built by maturin from the omml-rs engine
+revision pinned in native/Cargo.toml; every build checks that pin against the
+``native.revision`` record here before invoking maturin.
 """
 from __future__ import annotations
-import argparse, hashlib, json, os, shutil, subprocess, sys, tempfile, time, venv
+import argparse, hashlib, json, os, re, shutil, subprocess, sys, tempfile, time, venv, zipfile
 from pathlib import Path
-
-sys.path.insert(0, str(Path(__file__).resolve().parent))
-import platforms
 
 ROOT = Path(__file__).resolve().parents[1]
 CONFIG = json.loads((ROOT / "ci/native-source.json").read_text(encoding="utf-8"))
 PACKAGE = CONFIG["package"]
-NATIVE = CONFIG.get("native")
+NATIVE = CONFIG["native"]
 EVIDENCE = ROOT / ".ci-evidence"
-STAGING = ROOT / ".native"
-SOURCES = ROOT / ".native-src"
-LOCAL = json.loads(os.environ.get("CI_LOCAL_SOURCES", "{}"))
+NATIVE_MANIFEST = ROOT / "native" / "Cargo.toml"
+MATURIN = "maturin>=1.7,<2"
+FORBIDDEN = ("libomml.so", "libomml.dylib", "omml.dll", "build-info.json")
 
 
 def digest(path):
@@ -47,116 +39,67 @@ def run(command, label, cwd=ROOT, env=None, timeout=3600):
     return result.stdout
 
 
-def checkout(pin, name):
-    """Clone repository@revision into .native-src/<name> (public URL, or a local override)."""
-    repository, revision = pin["repository"], pin["revision"]
-    target = SOURCES / name
-    if (target / ".git").exists():
-        current = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=target, text=True).strip()
-        if current == revision:
-            return target
-        shutil.rmtree(target)
-    target.mkdir(parents=True)
-    origin = LOCAL.get(repository) or f"https://github.com/{repository}.git"
-    run(["git", "init", "-q", target], f"clone-{name}-init")
-    run(["git", "-C", target, "fetch", "-q", "--depth", "1", origin, revision], f"clone-{name}-fetch")
-    run(["git", "-C", target, "checkout", "-q", "FETCH_HEAD"], f"clone-{name}-checkout")
-    got = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=target, text=True).strip()
-    if got != revision:
-        raise SystemExit(f"{repository}: expected {revision}, fetched {got}")
-    return target
-
-
-def native_dir():
-    return ROOT / "src" / PACKAGE / "_native"
-
-
-def sibling_checkouts():
-    """Path dependencies (e.g. ../unitsdb-rs) are checked out next to the main source at their pins."""
-    for dep in (NATIVE.get("deps") or {}).values():
-        if dep.get("checkout_as"):
-            checkout(dep, dep["checkout_as"])
-
-
-def build_native(platform):
-    STAGING.mkdir(exist_ok=True)
-    kind = NATIVE["kind"]
-    sibling_checkouts()
-    rust = checkout(NATIVE, "rust")
-    if kind == "mml-dual":
-        framework = checkout(NATIVE["framework"], "framework")
-        run([sys.executable, ROOT / "build_native.py", "--framework-source", framework,
-             "--rust-source", rust, "--target-dir", SOURCES / "target"], "build-native")
-        shutil.copytree(native_dir(), STAGING / "_native", dirs_exist_ok=True)
-    elif kind == "prebuilt-library":
-        # The CI producer builds the pinned clean source and records a build receipt;
-        # scripts/build-wheel.py validates it against the pins and the actual binary.
-        run([sys.executable, ROOT / "scripts/build-native-receipt.py", "--rust-source", rust,
-             "--target-dir", SOURCES / "target", "--out-dir", STAGING,
-             "--pins", platform.pin_path], "build-native", timeout=14400)
-    elif kind == "cargo-build":
-        pass  # the package's own wheel builder runs cargo itself
-    else:
-        raise SystemExit(f"unknown native kind {kind}")
-    (STAGING / "receipt.json").write_text(json.dumps({
-        "platform": platform.id,
-        "rust_revision": NATIVE["revision"],
-        "files": {p.name: digest(p) for p in STAGING.rglob("*") if p.is_file()}},
-        indent=2) + "\n")
+def check_native_pin():
+    """native/Cargo.toml must pin the omml-rs engine revision and feature CI records."""
+    text = NATIVE_MANIFEST.read_text(encoding="utf-8")
+    dependency = re.search(r'^omml-rs\s*=\s*\{([^}]*)\}', text, re.M)
+    if not dependency:
+        raise SystemExit("native/Cargo.toml does not declare the omml-rs dependency")
+    fields = dependency.group(1)
+    revision = re.search(r'\brev\s*=\s*"([0-9a-f]{40})"', fields)
+    features = re.search(r'\bfeatures\s*=\s*\[([^\]]*)\]', fields)
+    if not revision or revision.group(1) != NATIVE["revision"]:
+        raise SystemExit(
+            "native/Cargo.toml pins omml-rs at "
+            f"{revision.group(1) if revision else None}, ci/native-source.json records {NATIVE['revision']}")
+    if not features or NATIVE["feature"] not in features.group(1):
+        raise SystemExit(f"native/Cargo.toml lacks the {NATIVE['feature']} engine feature")
+    lock = (NATIVE_MANIFEST.parent / "Cargo.lock").read_text(encoding="utf-8")
+    if f"#{NATIVE['revision']}" not in lock:
+        raise SystemExit("native/Cargo.lock does not lock the pinned omml-rs revision")
+    return revision.group(1)
 
 
 def build_python():
-    """Isolated build environment: Python 3.12+ runners ship without setuptools, and the
-    package builders call pip with --no-build-isolation."""
+    """Isolated build environment carrying the maturin wheel builder."""
     env_dir = ROOT / ".ci-build-venv"
     python = env_dir / ("Scripts/python.exe" if sys.platform == "win32" else "bin/python")
-    if not python.exists():
+    maturin = env_dir / ("Scripts/maturin.exe" if sys.platform == "win32" else "bin/maturin")
+    if not maturin.exists():
         venv.EnvBuilder(with_pip=True, clear=True, symlinks=sys.platform != "win32").create(env_dir)
-        run([python, "-m", "pip", "install", "--quiet", "setuptools>=61", "wheel"], "build-env")
-    return python
+        run([python, "-m", "pip", "install", "--quiet", MATURIN], "build-env")
+    return maturin
 
 
-def _build_wheel(dist, platform):
-    dist.mkdir(parents=True, exist_ok=True)
-    py = build_python()
-    if NATIVE is None:
-        run([py, "-m", "pip", "wheel", "--no-deps", "--no-build-isolation", "-w", dist, ROOT], "wheel")
-        return
-    kind = NATIVE["kind"]
-    sibling_checkouts()
-    rust = checkout(NATIVE, "rust")
-    # Wheel jobs run on fresh runners; restore exact notice sources without rebuilding.
-    run(["cargo", "fetch", "--locked"], "fetch-notice-sources", cwd=rust)
-    if kind == "mml-dual":
-        shutil.copytree(STAGING / "_native", native_dir(), dirs_exist_ok=True)
-        run([py, "-m", "pip", "wheel", "--no-deps", "--no-build-isolation", "-w", dist, ROOT], "wheel")
-    elif kind == "prebuilt-library":
-        library = STAGING / platform.library
-        run([py, ROOT / "scripts/build-wheel.py", "--rust-source", rust, "--library", library,
-             "--cargo-metadata", STAGING / "cargo-metadata.json", "--build-receipt", STAGING / "build-receipt.json",
-             "--pins", platform.pin_path, "--wheel-dir", dist], "wheel")
-    elif kind == "cargo-build":
-        run([py, ROOT / "scripts/build-wheel.py", "--rust-source", rust,
-             "--target-dir", SOURCES / "target", "--wheel-dir", dist], "wheel")
+def verify_wheel(wheel):
+    """The wheel carries the compiled extension and no removed ctypes library."""
+    with zipfile.ZipFile(wheel) as archive:
+        names = archive.namelist()
+        for name in names:
+            if Path(name).name in FORBIDDEN:
+                raise SystemExit(f"{wheel.name} carries the removed ctypes native library: {name}")
+        if not any(name.startswith(f"{PACKAGE}/_native") for name in names):
+            raise SystemExit(f"{wheel.name} lacks the compiled {PACKAGE}._native extension")
+        source = archive.read(f"{PACKAGE}/__init__.py").decode("utf-8")
+        if "ctypes" in source or "CDLL" in source or "OMML_NATIVE" in source:
+            raise SystemExit(f"{wheel.name} still carries the ctypes runtime")
 
 
-def build_wheel(dist, platform):
+def build_wheel(dist):
+    revision = check_native_pin()
     if dist.exists():
         shutil.rmtree(dist)
-    _build_wheel(dist, platform)
-    # linux_<arch> / linux_musl_<arch> -> the manylinux2014/musllinux_1_2 policy the
-    # native library actually needs (auditwheel-measured), retagged to the explicit
-    # release tags; twine check; tag listing.
-    # The pinned tools need Python >= 3.10, so CI can name a separate interpreter
-    # for them (WHEEL_TOOLS_PYTHON); the wheel itself is py3-none-<platform>.
-    tools = os.environ.get("WHEEL_TOOLS_PYTHON") or sys.executable
-    subprocess.run([tools, str(ROOT / "scripts/wheel_tags.py"), str(dist), "--pins", str(platform.pin_path)],
-                   cwd=ROOT, check=True)
-    wheels = sorted(dist.glob("*.whl"))
+    dist.mkdir(parents=True, exist_ok=True)
+    maturin = build_python()
+    # maturin reads [tool.maturin] manifest-path = native/Cargo.toml from pyproject.toml
+    # and compiles the engine into omml._native (abi3-py310) with the committed lock.
+    run([maturin, "build", "--release", "--locked", "--out", dist], "wheel", timeout=7200)
+    wheels = sorted(dist.glob(f"{PACKAGE}-*.whl"))
     if len(wheels) != 1:
         raise SystemExit(f"expected one wheel, found {[w.name for w in wheels]}")
+    verify_wheel(wheels[0])
     (EVIDENCE / "wheel.json").write_text(json.dumps({
-        "platform": platform.id, "wheel": wheels[0].name, "sha256": digest(wheels[0])},
+        "wheel": wheels[0].name, "sha256": digest(wheels[0]), "engine_revision": revision},
         indent=2) + "\n")
 
 
@@ -172,13 +115,11 @@ def _install_dist_wheel():
         shutil.rmtree(environment())
     venv.EnvBuilder(with_pip=True, clear=True, symlinks=sys.platform != "win32").create(environment())
     python = environment() / ("Scripts/python.exe" if sys.platform == "win32" else "bin/python")
-    extra = json.loads(os.environ.get("CI_EXTRA_WHEELS", "[]"))  # e.g. unitsml needs the asciiunits wheel
-    run([python, "-m", "pip", "install", "--no-index", *extra, wheels[0]], "install")
+    run([python, "-m", "pip", "install", "--no-index", wheels[0]], "install")
 
 
-def install_wheel(platform):
-    dist = ROOT / "dist"
-    build_wheel(dist, platform)
+def install_wheel():
+    build_wheel(ROOT / "dist")
     _install_dist_wheel()
 
 
@@ -206,41 +147,18 @@ def test_installed():
                        "import-location", cwd=work, env=clean).strip()
         if Path(location).is_relative_to(ROOT / "src"):
             raise SystemExit(f"{PACKAGE} imported from the source tree, not the installed wheel: {location}")
-        if CONFIG["tests"]:
-            names = [Path(t).stem for t in CONFIG["tests"]]
-            run([python, "-m", "unittest", "-v", *names], "test-installed", cwd=tests, env=clean)
-        else:
-            run([python, "-c", SEAL_CHECK], "test-installed", cwd=work, env=clean)
-
-
-SEAL_CHECK = """
-import hashlib, json, importlib.resources as r
-data = r.files('unitsdb') / 'data'
-manifest = json.loads((data / 'manifest.json').read_text(encoding='utf-8'))
-text = json.dumps(manifest)
-for name in ('unitsdb.json', 'lookup-index.json'):
-    sha = hashlib.sha256((data / name).read_bytes()).hexdigest()
-    assert sha in text, (name, sha)
-    print(name, sha)
-print('seals ok')
-"""
+        names = [Path(t).stem for t in CONFIG["tests"]]
+        run([python, "-m", "unittest", "-v", *names], "test-installed", cwd=tests, env=clean)
 
 
 def main():
     cli = argparse.ArgumentParser(description=__doc__)
-    cli.add_argument("step", choices=("build-native", "build-wheel", "install-wheel", "install-dist", "test-installed"))
-    cli.add_argument("--platform", help="matrix cell id, platform tag or pin file; default: this host")
-    args = cli.parse_args()
-    if args.step == "build-native":
-        build_native(platforms.pin_for(args.platform))
-    elif args.step == "build-wheel":
-        build_wheel(ROOT / "dist", platforms.pin_for(args.platform))
-    elif args.step == "install-wheel":
-        install_wheel(platforms.pin_for(args.platform))
-    elif args.step == "install-dist":
-        install_dist()
-    else:
-        test_installed()
+    cli.add_argument("step", choices=("build-wheel", "install-wheel", "install-dist", "test-installed"))
+    step = cli.parse_args().step
+    {"build-wheel": lambda: build_wheel(ROOT / "dist"),
+     "install-wheel": install_wheel,
+     "install-dist": install_dist,
+     "test-installed": test_installed}[step]()
 
 
 if __name__ == "__main__":

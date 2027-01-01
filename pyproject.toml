@@ -1,17 +1,23 @@
 [build-system]
-requires = ["setuptools>=69", "wheel>=0.43"]
-build-backend = "setuptools.build_meta"
+requires = ["maturin>=1.7,<2"]
+build-backend = "maturin"
 
 [project]
 name = "omml"
 version = "0.1.0"
-description = "Native generated OMML model and XML transport"
-requires-python = ">=3.9"
-license = "BSD-2-Clause"
+description = "Native generated OMML model and XML transport, bound to the omml-rs engine through PyO3"
+requires-python = ">=3.10"
+license = {text = "BSD-2-Clause"}
 readme = "README.md"
+classifiers = [
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Rust",
+  "Topic :: Software Development :: Compilers",
+  "Topic :: Text Processing :: General",
+]
 
-[tool.setuptools]
-license-files = ["NOTICE"]
-
-[tool.setuptools.packages.find]
-where = ["src"]
+[tool.maturin]
+manifest-path = "native/Cargo.toml"
+module-name = "omml._native"
+python-source = "src"
+python-packages = ["omml"]

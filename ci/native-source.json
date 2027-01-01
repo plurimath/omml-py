@@ -1,34 +1,22 @@
 {
   "package": "omml",
-  "planned_repository": "plurimath/omml-python",
-  "qualified_source_head": "ae8632c3cf2471850e414df5a33bec12c546f5c0",
+  "planned_repository": "plurimath/omml-py",
   "rust_toolchain": "1.95.0",
   "native": {
-    "kind": "prebuilt-library",
+    "kind": "pyo3-extension",
     "repository": "plurimath/omml-rs",
-    "local": "workspace/xml-native/omml-rs",
-    "revision": "a7cb82499e9bf17a06fafe6b047bdd253fae4176",
+    "revision": "bb4b74f2cac3e8129f9f2da8ca4121f34d8ce751",
+    "feature": "python-extension",
+    "manifest": "native/Cargo.toml",
     "public": true,
-    "deps": {
-      "lutaml_rs": {
-        "repository": "suleman-uzair/lutaml-rs",
-        "revision": "02340c77d8034826f285927520eda83cb89d4955",
-        "public": true
-      },
-      "moxml_rs": {
-        "repository": "lutaml/moxml-rs",
-        "revision": "c55a7ecf60764d75a7a0ef54f0e483ec40df4b73",
-        "public": true
-      }
-    },
-    "library_stem": "omml",
-    "binary_policy": "CI builds the pinned clean source with scripts/build-native-receipt.py; build-wheel.py --build-receipt validates commit, Cargo.lock, platform, metadata and the actual library hash. Without a receipt the fixed library_sha256 pin is enforced."
+    "policy": "maturin builds the omml._native PyO3 extension (abi3-py310) from the omml-rs revision pinned in native/Cargo.toml and its committed native/Cargo.lock; scripts/ci.py verifies the pin against this record before building."
   },
   "data": null,
   "tests": [
     "tests/test_installed.py",
     "tests/test_platform.py",
-    "tests/test_depth.py"
+    "tests/test_depth.py",
+    "tests/test_native_extension.py"
   ],
   "python_runtime": {
     "repository": "parsanol/parsanol-python",
