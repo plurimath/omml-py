@@ -54,6 +54,16 @@ class InstalledOMML(unittest.TestCase):
         self.assertEqual(resource.exception.contract["detail"], "element nesting depth limit exceeded")
         self.assertIsInstance(omml.parse(f'<m:oMath xmlns:m="{namespace}"/>'), dict)
 
+    def test_compiled_extension_without_ctypes(self):
+        from omml import _native
+        self.assertEqual(_native.abi_version(), 1)
+        self.assertNotEqual(_native.engine_version(), "")
+        self.assertNotIn("ctypes", sys.modules)
+        source = Path(omml.__file__).read_text(encoding="utf-8")
+        self.assertNotIn("ctypes", source)
+        self.assertNotIn("CDLL", source)
+        self.assertNotIn("OMML_NATIVE", source)
+
     def test_concurrent_native_calls(self):
         namespace = "http://schemas.openxmlformats.org/officeDocument/2006/math"
         xml = f'<m:oMath xmlns:m="{namespace}"><m:r><m:t>x</m:t></m:r></m:oMath>'

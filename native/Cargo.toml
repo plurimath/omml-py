@@ -1,0 +1,22 @@
+[package]
+publish = false
+name = "omml-native"
+version = "0.1.0"
+edition = "2021"
+license = "BSD-2-Clause"
+
+[lib]
+name = "_native"
+crate-type = ["cdylib"]
+
+[dependencies]
+# The engine with its PyO3 bindings, pinned to the engine revision the
+# wheel ships; bumped with the engine's release train.
+omml-rs = { git = "https://github.com/plurimath/omml-rs", rev = "bb4b74f2cac3e8129f9f2da8ca4121f34d8ce751", features = ["python-extension"] }
+# The module macro and types this crate names; abi3 keeps one wheel per
+# platform serving every Python >= 3.10 (pyproject's floor).
+pyo3 = { version = "0.29", features = ["extension-module", "abi3-py310"] }
+
+[profile.release]
+codegen-units = 1
+lto = true

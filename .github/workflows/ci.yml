@@ -10,16 +10,32 @@ concurrency:
   group: python-ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 jobs:
-  native:
-    name: Native stage (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 90
+  rust:
+    name: Rust lint (${{ matrix.check }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - os: ubuntu-22.04
-          - os: windows-latest
+        check: [fmt, clippy]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: '1.95.0'
+          components: rustfmt, clippy
+      - name: Check formatting
+        if: matrix.check == 'fmt'
+        run: cargo fmt --all -- --check
+        working-directory: native
+      - name: Clippy the extension
+        if: matrix.check == 'clippy'
+        run: cargo clippy --locked --all-targets -- -D warnings
+        working-directory: native
+  pin:
+    name: Replay pin checks
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -29,83 +45,24 @@ jobs:
         run: python -m pip install --disable-pip-version-check "--only-binary=:all:" pyyaml==6.0.3
       - name: Verify the replay pin checks
         run: python -m unittest discover -s scripts/tests -v
-      - name: Build the pinned public native library once (Linux container)
-        if: runner.os == 'Linux'
-        shell: bash
-        run: |
-          docker run --rm --platform linux/amd64 \
-            -v "$GITHUB_WORKSPACE":/io -w /io \
-            quay.io/pypa/manylinux2014_x86_64:2026.12.19-1 \
-            bash -c '
-              set -euo pipefail
-              export PATH=/opt/python/cp312-cp312/bin:$PATH
-              bash scripts/container-rust.sh
-              export PATH="$HOME/.cargo/bin:$PATH"
-              python3 scripts/ci.py build-native --platform manylinux-x86_64
-            '
-      - uses: dtolnay/rust-toolchain@stable
-        if: runner.os == 'Windows'
-        with:
-          toolchain: '1.95.0'
-      - name: Build the pinned public native library once (Windows)
-        if: runner.os == 'Windows'
-        run: python scripts/ci.py build-native --platform win-amd64
-      - uses: actions/upload-artifact@v4
-        with:
-          name: native-${{ matrix.os }}
-          include-hidden-files: true
-          path: .native/*
-          if-no-files-found: error
-          retention-days: 3
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: native-evidence-${{ matrix.os }}
-          path: .ci-evidence/*
-          include-hidden-files: true
-          if-no-files-found: warn
-          retention-days: 3
   wheel:
-    name: Platform wheel (${{ matrix.os }})
-    needs: native
+    name: Build wheel (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 30
+    timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - { os: ubuntu-22.04, platform: manylinux-x86_64 }
-          - { os: windows-latest, platform: win-amd64 }
+        os: [ubuntu-22.04, macos-latest, windows-latest]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - uses: actions/download-artifact@v4
-        with:
-          name: native-${{ matrix.os }}
-          path: .native
-      - name: Build the wheel from the pinned native stage (Linux container)
-        if: runner.os == 'Linux'
-        shell: bash
-        run: |
-          docker run --rm --platform linux/amd64 \
-            -v "$GITHUB_WORKSPACE":/io -w /io \
-            quay.io/pypa/manylinux2014_x86_64:2026.12.19-1 \
-            bash -c '
-              set -euo pipefail
-              export PATH=/opt/python/cp312-cp312/bin:$PATH
-              bash scripts/container-rust.sh
-              export PATH="$HOME/.cargo/bin:$PATH"
-              python3 scripts/ci.py build-wheel --platform manylinux-x86_64
-            '
       - uses: dtolnay/rust-toolchain@stable
-        if: runner.os == 'Windows'
         with:
           toolchain: '1.95.0'
-      - name: Build the wheel from the pinned native stage (Windows)
-        if: runner.os == 'Windows'
-        run: python scripts/ci.py build-wheel --platform win-amd64
+      - name: Build the PyO3 extension wheel with maturin
+        run: python scripts/ci.py build-wheel
       - uses: actions/upload-artifact@v4
         with:
           name: wheel-${{ matrix.os }}
@@ -128,13 +85,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-22.04]
-        python: ['3.9', '3.10', '3.11', '3.12', '3.13', '3.14', '3.15']
-        include:
-          - os: windows-latest
-            python: '3.15'
-          - os: windows-latest
-            python: '3.9'
+        os: [ubuntu-22.04, macos-latest, windows-latest]
+        python: ['3.10', '3.12', '3.15']
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
